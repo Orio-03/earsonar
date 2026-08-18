@@ -133,6 +133,12 @@ def _asset_detail() -> str:
 
 
 def _camera_detail(cfg) -> str:
+    """Check the camera produces a real image, not merely that it opens.
+
+    A webcam stuck in a bad state still opens, still reports a resolution, and still
+    returns ok=True from read() -- while handing back all-zero pixels. Checking only
+    the return flag reports a healthy camera when nothing is actually being captured.
+    """
     import cv2
 
     cap = cv2.VideoCapture(cfg.camera.index, cv2.CAP_DSHOW)
@@ -141,10 +147,32 @@ def _camera_detail(cfg) -> str:
             raise RuntimeError(f"camera index {cfg.camera.index} would not open")
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.camera.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.camera.height)
-        ok, frame = cap.read()
-        if not ok:
-            raise RuntimeError("camera opened but returned no frame (is another app using it?)")
-        return f"{frame.shape[1]}x{frame.shape[0]}"
+
+        frames = []
+        for _ in range(10):
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                frames.append(frame)
+        if not frames:
+            raise RuntimeError("camera opened but returned no frames (is another app using it?)")
+
+        last = frames[-1]
+        size = f"{last.shape[1]}x{last.shape[0]}"
+        brightest = max(float(f.mean()) for f in frames)
+        variation = max(float(f.std()) for f in frames)
+
+        if brightest < 1.0 and variation < 1.0:
+            raise RuntimeError(
+                f"camera returns blank black frames at {size}. It is enumerating but not "
+                "capturing. Unplug and replug the webcam (or disable/re-enable it in Device "
+                "Manager); also check nothing is covering the lens."
+            )
+        if variation < 3.0:
+            raise RuntimeError(
+                f"camera frames at {size} are nearly featureless (std {variation:.1f}) -- "
+                "the lens is probably covered."
+            )
+        return f"{size}, image OK (mean {brightest:.0f})"
     finally:
         cap.release()
 

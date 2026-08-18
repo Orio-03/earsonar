@@ -332,15 +332,42 @@ def main(argv=None) -> int:
                     (DISPLAY_WIDTH, int(round(frame.shape[0] * scale))),
                     interpolation=cv2.INTER_AREA,
                 )
-                _shade(canvas, 0, 60)
-                _text(
-                    canvas,
-                    "no face detected -- nothing is being recorded",
-                    (16, 40),
-                    scale=0.8,
-                    colour=(90, 90, 255),
-                    thickness=2,
-                )
+                # Distinguish "camera is dead" from "you are out of shot". A stuck
+                # webcam still opens and still returns ok=True, so a bare "no face
+                # detected" sends you looking in entirely the wrong place.
+                _shade(canvas, 0, 96)
+                if float(frame.std()) < 1.0:
+                    _text(
+                        canvas,
+                        "CAMERA IS NOT CAPTURING -- frames are blank",
+                        (16, 40),
+                        scale=0.8,
+                        colour=(90, 90, 255),
+                        thickness=2,
+                    )
+                    _text(
+                        canvas,
+                        "Unplug and replug the webcam, and check the lens is not covered.",
+                        (16, 74),
+                        scale=0.6,
+                        colour=(200, 200, 200),
+                    )
+                else:
+                    _text(
+                        canvas,
+                        "no face detected -- nothing is being recorded",
+                        (16, 40),
+                        scale=0.8,
+                        colour=(90, 90, 255),
+                        thickness=2,
+                    )
+                    _text(
+                        canvas,
+                        "Move into frame so both ears are visible.",
+                        (16, 74),
+                        scale=0.6,
+                        colour=(200, 200, 200),
+                    )
 
             cv2.imshow(window, canvas)
 
