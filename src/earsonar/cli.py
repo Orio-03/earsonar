@@ -263,6 +263,10 @@ def main(argv: list[str] | None = None) -> int:
     except EarSonarError as e:
         print(f"\n{type(e).__name__}: {e}", file=sys.stderr)
         return 1
+    except (FileNotFoundError, ValueError) as e:
+        # An empty or unusable dataset is a normal user-facing condition, not a crash.
+        print(f"\n{e}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
 
