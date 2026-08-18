@@ -75,6 +75,45 @@ HELP = [
 PROTOCOL = "ALTERNATE w and n every few seconds -- do NOT move between them"
 
 
+# Key handling is resolved here rather than inline so it can be tested without a
+# window. It must never depend on guided mode: an earlier version made the guided
+# branch the head of the same if/elif chain as the key handlers, which left every
+# key -- including quit and scenario switching -- unreachable whenever guided mode
+# was on.
+KEY_ACTIONS = {
+    "q": "quit",
+    "d": "toggle_crops",
+    "]": "next_scenario",
+    "[": "prev_scenario",
+    "+": "crop_up",
+    "=": "crop_up",
+    "-": "crop_down",
+}
+
+# Only meaningful when the operator is doing the labelling by hand.
+MANUAL_KEY_ACTIONS = {
+    "w": "record_wearing",
+    "n": "record_not_wearing",
+    "1": "shot_left",
+    "2": "shot_right",
+}
+
+
+def resolve_key(key: int, *, guided: bool) -> str | None:
+    """Map a cv2 key code to an action name, or None."""
+    if key in (255, -1):
+        return None
+    try:
+        char = chr(key)
+    except ValueError:
+        return None
+    if char in KEY_ACTIONS:
+        return KEY_ACTIONS[char]
+    if not guided:
+        return MANUAL_KEY_ACTIONS.get(char)
+    return None
+
+
 # --- guided mode -----------------------------------------------------------
 #
 # Holding a key by hand reliably produced 13-27 second blocks: roughly one WEARING
@@ -454,40 +493,32 @@ def main(
             key = cv2.waitKey(1) & 0xFF
             recording = None
             blocked = None
-            if runner is not None:
-                runner.tick()
-                recording = runner.label()
-                # A neg_* scenario is not-wearing by definition, so the guided
-                # wearing phase must not fire there.
-                if recording == "wearing" and SCENARIOS[scenario_idx][0].startswith(NEGATIVE_ONLY_PREFIX):
-                    recording = None
-            elif key == ord("w"):
+            action = resolve_key(key, guided=runner is not None)
+
+            if action == "quit":
+                break
+            elif action == "toggle_crops":
+                debug = not debug
+            elif action in ("next_scenario", "prev_scenario"):
+                step = 1 if action == "next_scenario" else -1
+                scenario_idx = (scenario_idx + step) % len(SCENARIOS)
+                if runner:
+                    runner.reset()
+            elif action == "crop_up":
+                half_scale = min(0.60, half_scale + 0.01)
+            elif action == "crop_down":
+                half_scale = max(0.05, half_scale - 0.01)
+            elif action == "record_wearing":
                 if SCENARIOS[scenario_idx][0].startswith(NEGATIVE_ONLY_PREFIX):
                     # Almost always a forgotten scenario switch, not an intent to
                     # label buds-in-hand as worn.
                     blocked = SCENARIOS[scenario_idx][0]
                 else:
                     recording = "wearing"
-            elif key == ord("n"):
+            elif action == "record_not_wearing":
                 recording = "not_wearing"
-            elif key == ord("q"):
-                break
-            elif key == ord("d"):
-                debug = not debug
-            elif key == ord("]"):
-                scenario_idx = (scenario_idx + 1) % len(SCENARIOS)
-                if runner:
-                    runner.reset()
-            elif key == ord("["):
-                scenario_idx = (scenario_idx - 1) % len(SCENARIOS)
-                if runner:
-                    runner.reset()
-            elif key in (ord("+"), ord("=")):
-                half_scale = min(0.60, half_scale + 0.01)
-            elif key == ord("-"):
-                half_scale = max(0.05, half_scale - 0.01)
-            elif key in (ord("1"), ord("2")) and face is not None:
-                side = Side.LEFT if key == ord("1") else Side.RIGHT
+            elif action in ("shot_left", "shot_right") and face is not None:
+                side = Side.LEFT if action == "shot_left" else Side.RIGHT
                 session.add(
                     frame,
                     face,
@@ -497,6 +528,14 @@ def main(
                     half_scale,
                 )
                 print(f"  single-ear sample: {side.value}")
+
+            # Guided mode owns the labelling; it runs alongside key handling, never
+            # in place of it.
+            if runner is not None:
+                runner.tick()
+                recording = runner.label()
+                if recording == "wearing" and SCENARIOS[scenario_idx][0].startswith(NEGATIVE_ONLY_PREFIX):
+                    recording = None
 
             if (
                 recording

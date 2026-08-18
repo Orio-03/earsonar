@@ -106,3 +106,46 @@ def test_remaining_counts_down(runner):
     first = runner.remaining()
     runner.clock["t"] += 1.0
     assert runner.remaining() == pytest.approx(first - 1.0, abs=1e-6)
+
+
+# --- key handling ----------------------------------------------------------
+#
+# Regression: the guided branch was made the head of the same if/elif chain as the
+# key handlers, so with --guided every elif was unreachable. Scenario switching,
+# crop tuning and even quit silently stopped working.
+
+from earsonar.tools.capture import KEY_ACTIONS, resolve_key  # noqa: E402
+
+
+@pytest.mark.parametrize("char,action", sorted(KEY_ACTIONS.items()))
+def test_navigation_keys_work_in_both_modes(char, action):
+    assert resolve_key(ord(char), guided=True) == action
+    assert resolve_key(ord(char), guided=False) == action
+
+
+def test_quit_always_resolves():
+    """Losing quit strands the operator with no way to save the session."""
+    assert resolve_key(ord("q"), guided=True) == "quit"
+    assert resolve_key(ord("q"), guided=False) == "quit"
+
+
+def test_scenario_switching_works_under_guided():
+    assert resolve_key(ord("]"), guided=True) == "next_scenario"
+    assert resolve_key(ord("["), guided=True) == "prev_scenario"
+
+
+@pytest.mark.parametrize("char", ["w", "n", "1", "2"])
+def test_manual_labelling_keys_are_inert_under_guided(char):
+    """Guided mode owns the labels; a stray keypress must not inject a different one."""
+    assert resolve_key(ord(char), guided=True) is None
+    assert resolve_key(ord(char), guided=False) is not None
+
+
+@pytest.mark.parametrize("key", [255, -1, 0])
+def test_no_keypress_resolves_to_nothing(key):
+    assert resolve_key(key, guided=True) is None
+    assert resolve_key(key, guided=False) is None
+
+
+def test_unknown_key_is_ignored():
+    assert resolve_key(ord("z"), guided=False) is None
