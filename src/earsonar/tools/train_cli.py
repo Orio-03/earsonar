@@ -87,7 +87,21 @@ def main(argv=None, *, force: bool = False, seed: int = 0) -> int:
     if montage:
         print(f"\n  worst-scoring crops: {montage}")
 
-    failures, skipped = train_mod.check_bar(metrics)
+    coverage = train_mod.scenario_coverage(data, train_idx, test_idx)
+    starved = {
+        tag: c["n_train"] for tag, c in coverage.items() if c["n_train"] < train_mod.MIN_TRAIN_PER_SCENARIO
+    }
+    if starved:
+        print("\n  !! SPLIT PROBLEM: scenarios tested but barely/never trained on:")
+        for tag, n in sorted(starved.items()):
+            print(f"       {tag:18} {n} training examples")
+        print(
+            "     Their scores measure the split, not the model. This happens when a\n"
+            "     capture session covers scenarios the others do not. Fix it by making\n"
+            "     every session cover the same scenario list."
+        )
+
+    failures, skipped = train_mod.check_bar(metrics, coverage)
     report = {
         "trained_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "model": name,

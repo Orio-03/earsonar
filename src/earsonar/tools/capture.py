@@ -49,6 +49,12 @@ SCENARIOS = [
     ("neg_around_neck", "NOT WEARING: buds hanging around your neck by the cable"),
 ]
 
+# A "neg_*" scenario means the buds are out of the ears by definition, so a WEARING
+# label there is a contradiction -- it teaches the model the opposite of the point.
+# The first real capture produced 34 such crops from holding `w` without switching
+# the scenario back, so recording them is blocked rather than merely discouraged.
+NEGATIVE_ONLY_PREFIX = "neg_"
+
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 # The preview is downscaled to this width before any overlay is drawn, so the text is
@@ -135,7 +141,7 @@ def _text(canvas, s, org, *, scale=0.62, colour=(255, 255, 255), thickness=2) ->
     cv2.putText(canvas, s, org, FONT, scale, colour, thickness, cv2.LINE_AA)
 
 
-def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px, show_crops):
+def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px, show_crops, blocked=None):
     """Build the preview image.
 
     The frame is downscaled to DISPLAY_WIDTH *before* anything is drawn on it. Drawing
@@ -176,7 +182,19 @@ def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px
     )
 
     # --- recording banner: impossible to miss ---
-    if recording:
+    if blocked:
+        _shade(canvas, height - 132, height - 78, alpha=0.65)
+        msg = f"'{blocked}' is a NOT-WEARING scenario -- press n, or [ ] to switch"
+        (tw, _), _ = cv2.getTextSize(msg, FONT, 0.68, 2)
+        _text(
+            canvas,
+            msg,
+            ((DISPLAY_WIDTH - tw) // 2, height - 96),
+            scale=0.68,
+            colour=(80, 200, 255),
+            thickness=2,
+        )
+    elif recording:
         colour = (90, 240, 90) if recording == "wearing" else (90, 170, 255)
         text = f"RECORDING  {recording.replace('_', ' ').upper()}"
         (tw, _), _ = cv2.getTextSize(text, FONT, 1.0, 3)
@@ -198,15 +216,11 @@ def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px
     # --- what the classifier actually sees ---
     if show_crops:
         strip = [
-            cv2.cvtColor(canonical_crop(frame, b, crop_px), cv2.COLOR_GRAY2BGR)
-            for b in boxes
-            if b.is_valid
+            cv2.cvtColor(canonical_crop(frame, b, crop_px), cv2.COLOR_GRAY2BGR) for b in boxes if b.is_valid
         ]
         if strip:
             tile = 132
-            preview = np.hstack(
-                [cv2.resize(c, (tile, tile), interpolation=cv2.INTER_NEAREST) for c in strip]
-            )
+            preview = np.hstack([cv2.resize(c, (tile, tile), interpolation=cv2.INTER_NEAREST) for c in strip])
             h, w = preview.shape[:2]
             x0, y0 = DISPLAY_WIDTH - w - 14, 120
             canvas[y0 : y0 + h, x0 : x0 + w] = preview
@@ -259,8 +273,14 @@ def main(argv=None) -> int:
 
             key = cv2.waitKey(1) & 0xFF
             recording = None
+            blocked = None
             if key == ord("w"):
-                recording = "wearing"
+                if SCENARIOS[scenario_idx][0].startswith(NEGATIVE_ONLY_PREFIX):
+                    # Almost always a forgotten scenario switch, not an intent to
+                    # label buds-in-hand as worn.
+                    blocked = SCENARIOS[scenario_idx][0]
+                else:
+                    recording = "wearing"
             elif key == ord("n"):
                 recording = "not_wearing"
             elif key == ord("q"):
@@ -324,6 +344,7 @@ def main(argv=None) -> int:
                     recording,
                     det.crop_px,
                     debug,
+                    blocked,
                 )
             else:
                 scale = DISPLAY_WIDTH / frame.shape[1]

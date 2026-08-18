@@ -227,7 +227,32 @@ MIN_CONFIDENT_FOR_PRECISION = 100
 MIN_HARD_NEGATIVE_SAMPLES = 20
 
 
-def check_bar(metrics: dict) -> tuple[list[str], list[str]]:
+def scenario_coverage(data: Dataset, train_idx, test_idx) -> dict[str, dict]:
+    """Per-scenario training counts, for scenarios that appear in the test set.
+
+    With few capture sessions a session-grouped split can put an entire scenario
+    exclusively in test -- the model then scores near chance on it for the trivial
+    reason that it never saw one. That is a dataset problem, and it must not be
+    reported as a model failure.
+    """
+    train_tags = data.scenarios[train_idx]
+    coverage = {}
+    for tag in sorted(set(data.scenarios[test_idx].tolist())):
+        mask = train_tags == tag
+        coverage[tag] = {
+            "n_train": int(mask.sum()),
+            "n_train_wearing": int(data.y[train_idx][mask].sum()) if mask.any() else 0,
+            "n_train_not_wearing": int((1 - data.y[train_idx][mask]).sum()) if mask.any() else 0,
+        }
+    return coverage
+
+
+# Below this many training examples, a scenario's test score says more about the
+# split than about the model.
+MIN_TRAIN_PER_SCENARIO = 10
+
+
+def check_bar(metrics: dict, coverage: dict[str, dict] | None = None) -> tuple[list[str], list[str]]:
     """Return (failures, not_evaluated).
 
     `failures` are criteria the model genuinely missed. `not_evaluated` are criteria
@@ -263,10 +288,18 @@ def check_bar(metrics: dict) -> tuple[list[str], list[str]]:
     if metrics["abstain_fraction"] > BAR["abstain_fraction_max"]:
         failures.append(f"abstain fraction {metrics['abstain_fraction']:.3f} > {BAR['abstain_fraction_max']}")
 
+    coverage = coverage or {}
     for tag in HARD_NEGATIVE_TAGS:
         stats = metrics["per_scenario"].get(tag)
+        trained = coverage.get(tag, {}).get("n_train")
         if stats is None:
             skipped.append(f"hard negative {tag}: not captured")
+        elif trained is not None and trained < MIN_TRAIN_PER_SCENARIO:
+            # Scoring a scenario the model never trained on measures the split.
+            skipped.append(
+                f"hard negative {tag}: only {trained} training examples "
+                f"(scored {stats['accuracy']:.3f}, but this measures the split, not the model)"
+            )
         elif stats["n"] < MIN_HARD_NEGATIVE_SAMPLES:
             skipped.append(
                 f"hard negative {tag}: only {stats['n']} held-out samples "

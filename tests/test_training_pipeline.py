@@ -340,3 +340,57 @@ def test_geometry_drift_is_fatal(sessions, tmp_path):
 
     # Loading without a config to check against is still allowed.
     assert EarClassifier.load(path) is not None
+
+
+# --- scenario coverage -----------------------------------------------------
+#
+# Regression: with two sessions covering different scenario lists, the grouped split
+# put every hard negative exclusively in test. The model scored 0.42 on neg_in_hand
+# purely because it had never seen one, which looked like an unlearnable category.
+
+
+def test_coverage_counts_training_examples_per_tested_scenario():
+    data = train_mod.Dataset(
+        X=np.zeros((6, 8, 8), dtype=np.uint8),
+        y=np.array([1, 0, 1, 0, 1, 0]),
+        groups=np.array(["a", "a", "a", "b", "b", "b"]),
+        scenarios=np.array(["neutral", "neutral", "neutral", "neutral", "neg_in_hand", "neg_in_hand"]),
+        sides=np.array(["left"] * 6),
+    )
+    coverage = train_mod.scenario_coverage(data, np.array([0, 1, 2]), np.array([3, 4, 5]))
+    assert coverage["neutral"]["n_train"] == 3
+    assert coverage["neg_in_hand"]["n_train"] == 0
+
+
+def test_untrained_hard_negative_is_a_dataset_gap_not_a_failure():
+    metrics = metrics_for(
+        per_scenario={
+            "neutral": {"n": 500, "accuracy": 0.98},
+            "neg_in_hand": {"n": 38, "accuracy": 0.421},
+            "neg_on_desk": {"n": 40, "accuracy": 0.99},
+            "neg_around_neck": {"n": 40, "accuracy": 0.99},
+        }
+    )
+    coverage = {
+        "neg_in_hand": {"n_train": 0},
+        "neg_on_desk": {"n_train": 200},
+        "neg_around_neck": {"n_train": 200},
+    }
+    failures, skipped = train_mod.check_bar(metrics, coverage)
+    assert not any("neg_in_hand" in f for f in failures)
+    assert any("neg_in_hand" in s and "measures the split" in s for s in skipped)
+
+
+def test_trained_hard_negative_that_scores_badly_still_fails():
+    """The gap guard must not become a blanket excuse for a genuinely bad model."""
+    metrics = metrics_for(
+        per_scenario={
+            "neutral": {"n": 500, "accuracy": 0.98},
+            "neg_in_hand": {"n": 38, "accuracy": 0.42},
+            "neg_on_desk": {"n": 40, "accuracy": 0.99},
+            "neg_around_neck": {"n": 40, "accuracy": 0.99},
+        }
+    )
+    coverage = {t: {"n_train": 200} for t in train_mod.HARD_NEGATIVE_TAGS}
+    failures, _ = train_mod.check_bar(metrics, coverage)
+    assert any("neg_in_hand" in f for f in failures)
