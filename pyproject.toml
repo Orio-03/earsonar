@@ -1,0 +1,44 @@
+[project]
+name = "earsonar"
+version = "0.1.0"
+description = "Switch SteelSeries GG Sonar's audio output based on whether IEMs are actually in your ears"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # mediapipe pulls opencv-contrib-python (GUI-capable). Never add opencv-python
+    # or opencv-python-headless alongside it -- they collide on the `cv2` import name.
+    "mediapipe>=1.0,<2",
+    "numpy>=1.26,<3",
+    "scikit-learn>=1.5",
+    "joblib>=1.4",
+    "httpx>=0.27",
+    "pystray>=0.19",
+    "pillow>=10",
+    "winotify>=1.1",
+]
+
+[project.optional-dependencies]
+call-guard = ["pycaw>=20240210", "comtypes"]
+dev = ["pytest>=8", "pytest-cov", "ruff", "mypy"]
+
+[project.scripts]
+earsonar = "earsonar.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/earsonar"]
+
+[tool.ruff]
+# 110 rather than 100: the remainder are unsplittable diagnostic strings, and
+# breaking them would make the error messages harder to grep for.
+line-length = 110
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

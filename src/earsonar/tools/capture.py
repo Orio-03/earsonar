@@ -1,0 +1,359 @@
+"""Labelled dataset capture.
+
+Two decisions here matter more than they look:
+
+1. Recording happens at ~4 fps while a key is held, not at full frame rate. Fifteen
+   seconds of holding a key should yield ~60 usable frames, not 450 near-duplicates
+   that inflate the dataset without adding information.
+
+2. Full frames are saved alongside a landmark/pose sidecar, not just the crops. Crop
+   geometry will be retuned at least once; storing frames means `train` regenerates
+   crops instantly instead of demanding a re-shoot.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .. import config as config_mod
+from .. import paths
+from ..vision.camera import CameraSource
+from ..vision.geometry import Side, box_corners, canonical_crop, ear_box, pose_is_usable
+from ..vision.landmarks import FaceTracker
+
+RECORD_FPS = 4.0
+
+# Coverage checklist. Balanced counts across these matter far more than raw volume,
+# and the hard negatives are what decide whether the classifier is usable at all.
+SCENARIOS = [
+    ("neutral", "Look at the screen normally"),
+    ("head_left_20", "Turn head slightly left"),
+    ("head_left_45", "Turn head well left"),
+    ("head_right_20", "Turn head slightly right"),
+    ("head_right_45", "Turn head well right"),
+    ("head_down", "Look down at the keyboard"),
+    ("lean_back", "Lean back in the chair"),
+    ("hair_tucked", "Hair tucked behind ears"),
+    ("hair_loose", "Hair loose over ears"),
+    ("lighting_alt", "Change the lighting (lamp on/off, blinds)"),
+    # Hard negatives -- only meaningful for the NOT_WEARING class.
+    ("neg_in_hand", "NOT WEARING: hold the buds in your hand near your face"),
+    ("neg_on_desk", "NOT WEARING: buds on the desk, visible in frame"),
+    ("neg_around_neck", "NOT WEARING: buds hanging around your neck by the cable"),
+]
+
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+
+# The preview is downscaled to this width before any overlay is drawn, so the text is
+# rendered at the size it is actually displayed at rather than being resampled with
+# the frame. That was the whole cause of the unreadable overlay.
+DISPLAY_WIDTH = 1120
+
+HELP = [
+    "HOLD w = record WEARING     HOLD n = record NOT WEARING     [ ] = change scenario",
+    "1 / 2 = one-ear shot (left/right)     + - = crop size     d = crop view     q = quit & save",
+]
+
+
+class Session:
+    def __init__(self, root: Path, cfg):
+        self.id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+        self.dir = root / self.id
+        self.frames_dir = self.dir / "frames"
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+        self.labels_path = self.dir / "labels.jsonl"
+        self.cfg = cfg
+        self.counts: dict[tuple[str, str], int] = {}
+        self._n = 0
+        self._fh = self.labels_path.open("a", encoding="utf-8")
+
+    def add(self, frame, face, label_left, label_right, scenario, crop_half_scale):
+        self._n += 1
+        name = f"{self._n:06d}.png"
+        cv2.imwrite(str(self.frames_dir / name), frame)
+        row = {
+            "frame_file": name,
+            "t": time.time(),
+            "label_left": label_left,
+            "label_right": label_right,
+            "scenario_tag": scenario,
+            "yaw": face.pose.yaw_deg,
+            "pitch": face.pose.pitch_deg,
+            "roll": face.pose.roll_deg,
+            "frame_size": list(face.frame_size),
+            "crop_half_scale": crop_half_scale,
+            # Storing landmarks lets train/ regenerate crops without re-running
+            # mediapipe over every saved frame.
+            "landmarks": np.round(face.points, 2).tolist(),
+        }
+        self._fh.write(json.dumps(row) + "\n")
+        self._fh.flush()
+        for label in (label_left, label_right):
+            if label is not None:
+                self.counts[(scenario, label)] = self.counts.get((scenario, label), 0) + 1
+
+    def total(self, label: str) -> int:
+        return sum(v for (_, lab), v in self.counts.items() if lab == label)
+
+    def close(self, cfg):
+        self._fh.close()
+        (self.dir / "session.json").write_text(
+            json.dumps(
+                {
+                    "session_id": self.id,
+                    "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "counts": {f"{s}|{lab}": n for (s, lab), n in self.counts.items()},
+                    "wearing": self.total("wearing"),
+                    "not_wearing": self.total("not_wearing"),
+                    "detection_config": asdict(cfg.detection),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+
+def _shade(canvas, y0: int, y1: int, alpha: float = 0.75) -> None:
+    """Darken a horizontal band so text has guaranteed contrast over any scene."""
+    y0, y1 = max(0, y0), min(canvas.shape[0], y1)
+    if y1 <= y0:
+        return
+    band = canvas[y0:y1]
+    canvas[y0:y1] = cv2.addWeighted(band, 1.0 - alpha, np.zeros_like(band), alpha, 0)
+
+
+def _text(canvas, s, org, *, scale=0.62, colour=(255, 255, 255), thickness=2) -> None:
+    """Anti-aliased text with a dark outline. LINE_AA is what keeps edges crisp."""
+    cv2.putText(canvas, s, org, FONT, scale, (0, 0, 0), thickness + 3, cv2.LINE_AA)
+    cv2.putText(canvas, s, org, FONT, scale, colour, thickness, cv2.LINE_AA)
+
+
+def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px, show_crops):
+    """Build the preview image.
+
+    The frame is downscaled to DISPLAY_WIDTH *before* anything is drawn on it. Drawing
+    on the raw 1920x1080 frame and letting the window shrink it afterwards is what made
+    the overlay unreadable -- the text got resampled along with the picture.
+    """
+    scale = DISPLAY_WIDTH / frame.shape[1]
+    canvas = cv2.resize(
+        frame, (DISPLAY_WIDTH, int(round(frame.shape[0] * scale))), interpolation=cv2.INTER_AREA
+    )
+    height = canvas.shape[0]
+
+    for box in boxes:
+        colour = (80, 230, 80) if box.is_valid else (110, 110, 110)
+        cv2.polylines(canvas, [(box_corners(box) * scale).astype(np.int32)], True, colour, 2)
+        label = box.side.value if box.is_valid else f"{box.side.value} ({box.status.value})"
+        _text(
+            canvas,
+            label,
+            (int((box.cx - box.half) * scale), int((box.cy - box.half) * scale) - 10),
+            scale=0.55,
+            colour=colour,
+        )
+
+    # --- header: what to do right now ---
+    tag, prompt = scenario
+    _shade(canvas, 0, 108)
+    _text(canvas, prompt, (16, 34), scale=0.78, colour=(120, 220, 255), thickness=2)
+    _text(canvas, f"scenario: {tag}", (16, 66), scale=0.6, colour=(210, 210, 210))
+    _text(
+        canvas,
+        f"wearing {session.total('wearing')}   not_wearing {session.total('not_wearing')}"
+        f"   |   yaw {face.pose.yaw_deg:+.0f}  pitch {face.pose.pitch_deg:+.0f}"
+        f"  roll {face.pose.roll_deg:+.0f}   |   crop {half_scale:.2f}",
+        (16, 94),
+        scale=0.56,
+        colour=(190, 190, 190),
+    )
+
+    # --- recording banner: impossible to miss ---
+    if recording:
+        colour = (90, 240, 90) if recording == "wearing" else (90, 170, 255)
+        text = f"RECORDING  {recording.replace('_', ' ').upper()}"
+        (tw, _), _ = cv2.getTextSize(text, FONT, 1.0, 3)
+        _shade(canvas, height - 132, height - 78, alpha=0.6)
+        _text(
+            canvas,
+            text,
+            ((DISPLAY_WIDTH - tw) // 2, height - 94),
+            scale=1.0,
+            colour=colour,
+            thickness=3,
+        )
+
+    # --- footer: keys, always visible ---
+    _shade(canvas, height - 70, height)
+    _text(canvas, HELP[0], (16, height - 42), scale=0.58, colour=(235, 235, 235))
+    _text(canvas, HELP[1], (16, height - 16), scale=0.58, colour=(180, 180, 180))
+
+    # --- what the classifier actually sees ---
+    if show_crops:
+        strip = [
+            cv2.cvtColor(canonical_crop(frame, b, crop_px), cv2.COLOR_GRAY2BGR)
+            for b in boxes
+            if b.is_valid
+        ]
+        if strip:
+            tile = 132
+            preview = np.hstack(
+                [cv2.resize(c, (tile, tile), interpolation=cv2.INTER_NEAREST) for c in strip]
+            )
+            h, w = preview.shape[:2]
+            x0, y0 = DISPLAY_WIDTH - w - 14, 120
+            canvas[y0 : y0 + h, x0 : x0 + w] = preview
+            cv2.rectangle(canvas, (x0 - 2, y0 - 2), (x0 + w + 1, y0 + h + 1), (80, 230, 80), 2)
+            _text(canvas, "classifier view", (x0, y0 - 10), scale=0.5, colour=(80, 230, 80))
+
+    return canvas
+
+
+def main(argv=None) -> int:
+    cfg = config_mod.load()
+    paths.ensure_dirs()
+    session = Session(paths.sessions_dir(), cfg)
+    print(f"session: {session.dir}")
+    print("\n".join(HELP))
+
+    det = cfg.detection
+    half_scale = det.crop_half_scale
+    scenario_idx = 0
+    debug = True
+    last_record = 0.0
+    window = "earsonar capture"
+
+    with (
+        CameraSource(cfg.camera.index, cfg.camera.width, cfg.camera.height, target_fps=15.0) as cam,
+        FaceTracker() as tracker,
+    ):
+        while True:
+            frame = cam.read()
+            if frame is None:
+                continue
+            frame = cv2.flip(frame, 1)
+
+            face = tracker.detect(frame)
+            boxes = []
+            if face is not None:
+                boxes = [
+                    ear_box(
+                        face.points,
+                        side,
+                        face.pose,
+                        frame_size=face.frame_size,
+                        half_scale=half_scale,
+                        lateral_offset=det.crop_lateral_offset,
+                        vertical_offset=det.crop_vertical_offset,
+                        occlusion_ratio=det.occlusion_ratio,
+                    )
+                    for side in (Side.LEFT, Side.RIGHT)
+                ]
+
+            key = cv2.waitKey(1) & 0xFF
+            recording = None
+            if key == ord("w"):
+                recording = "wearing"
+            elif key == ord("n"):
+                recording = "not_wearing"
+            elif key == ord("q"):
+                break
+            elif key == ord("d"):
+                debug = not debug
+            elif key == ord("]"):
+                scenario_idx = (scenario_idx + 1) % len(SCENARIOS)
+            elif key == ord("["):
+                scenario_idx = (scenario_idx - 1) % len(SCENARIOS)
+            elif key in (ord("+"), ord("=")):
+                half_scale = min(0.60, half_scale + 0.01)
+            elif key == ord("-"):
+                half_scale = max(0.05, half_scale - 0.01)
+            elif key in (ord("1"), ord("2")) and face is not None:
+                side = Side.LEFT if key == ord("1") else Side.RIGHT
+                session.add(
+                    frame,
+                    face,
+                    "wearing" if side is Side.LEFT else None,
+                    "wearing" if side is Side.RIGHT else None,
+                    SCENARIOS[scenario_idx][0],
+                    half_scale,
+                )
+                print(f"  single-ear sample: {side.value}")
+
+            if (
+                recording
+                and face is not None
+                and pose_is_usable(
+                    face.pose,
+                    max_pitch_deg=det.max_pitch_deg,
+                    max_yaw_near_deg=det.max_yaw_near_deg,
+                )
+                and time.monotonic() - last_record >= 1.0 / RECORD_FPS
+            ):
+                last_record = time.monotonic()
+                # Only label ears the geometry considers usable this frame.
+                lab = {Side.LEFT: None, Side.RIGHT: None}
+                for box in boxes:
+                    if box.is_valid:
+                        lab[box.side] = recording
+                if any(lab.values()):
+                    session.add(
+                        frame,
+                        face,
+                        lab[Side.LEFT],
+                        lab[Side.RIGHT],
+                        SCENARIOS[scenario_idx][0],
+                        half_scale,
+                    )
+
+            if face is not None:
+                canvas = render(
+                    frame,
+                    face,
+                    boxes,
+                    SCENARIOS[scenario_idx],
+                    session,
+                    half_scale,
+                    recording,
+                    det.crop_px,
+                    debug,
+                )
+            else:
+                scale = DISPLAY_WIDTH / frame.shape[1]
+                canvas = cv2.resize(
+                    frame,
+                    (DISPLAY_WIDTH, int(round(frame.shape[0] * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+                _shade(canvas, 0, 60)
+                _text(
+                    canvas,
+                    "no face detected -- nothing is being recorded",
+                    (16, 40),
+                    scale=0.8,
+                    colour=(90, 90, 255),
+                    thickness=2,
+                )
+
+            cv2.imshow(window, canvas)
+
+        cv2.destroyAllWindows()
+
+    session.close(cfg)
+    print(f"\nsaved {session.total('wearing')} wearing / {session.total('not_wearing')} not_wearing")
+    print(f"session dir: {session.dir}")
+    if half_scale != det.crop_half_scale:
+        print(f"\nNOTE: you tuned crop_half_scale to {half_scale:.2f}.")
+        print("Put that in config.toml under [detection] before training.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

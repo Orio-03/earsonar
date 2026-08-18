@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Trained models and captured data live in %LOCALAPPDATA%\earsonar, but ignore
+# any strays that end up in the tree.
+*.joblib
+data/
+logs/
+
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage

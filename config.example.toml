@@ -1,0 +1,80 @@
+# earsonar configuration
+#
+# Copy to %LOCALAPPDATA%\earsonar\config.toml and edit. Every value below is the
+# built-in default, so an absent file behaves identically to this one.
+#
+# Targets are matched by friendlyName SUBSTRING against Sonar's live device list,
+# case-insensitively. Never device IDs: a disconnected Bluetooth speaker has no ID
+# in the list at all. The substring must match exactly one active physical output.
+
+# Log intended switches without performing them.
+dry_run = false
+
+[targets]
+iem_name = "USB-C to 3.5mm Headphone Jack Adapter"
+speaker_name = "JBL Charge 5"
+
+[sonar]
+# Only render channels may be listed. "mic" is a capture channel and is rejected.
+channels = ["game", "media", "chat", "aux"]
+timeout_s = 3.0
+poll_interval_s = 30.0
+
+[camera]
+index = 0
+width = 1280
+height = 720
+# 8 fps is plenty: confirmation windows are measured in seconds, and inference
+# costs ~8 ms per frame.
+target_fps = 8.0
+
+[detection]
+# Probability bands. Between p_low and p_high a frame casts no vote at all.
+p_high = 0.85
+p_low = 0.15
+# Widened band when only one ear is visible.
+p_high_single = 0.90
+p_low_single = 0.10
+# Ears disagreeing by more than this means something is wrong -> abstain.
+max_ear_disagreement = 0.50
+
+# Head-pose gating, degrees.
+max_yaw_both_deg = 25.0   # beyond this, only the camera-facing ear is trusted
+max_yaw_near_deg = 55.0   # beyond this, abstain entirely
+max_pitch_deg = 30.0      # looking down at the keyboard -> abstain
+
+# Ear crop geometry, in units of face height (forehead landmark 10 to chin 152).
+crop_half_scale = 0.22
+crop_lateral_offset = 0.06
+crop_vertical_offset = 0.02
+crop_px = 64
+
+[decision]
+# Asymmetric on purpose. Switching to the speaker is the loud, socially costly
+# mistake -- it broadcasts your audio to the room -- so it demands more evidence
+# than switching to the (silent) IEMs.
+confirm_to_iem_s = 2.5
+confirm_to_speaker_s = 5.0
+
+# Of the decisive frames in the confirmation window, this fraction must agree.
+min_confirm_ratio = 0.80
+min_decisive_frames = 15
+
+# No decisive frames for this long -> UNKNOWN, which HOLDS the current output and
+# never switches. Walking away from the desk must not move your audio.
+unknown_after_s = 2.0
+
+# Hard lockout after any switch, bounding worst-case flapping.
+switch_cooldown_s = 20.0
+
+# If you change the output yourself in the Sonar UI, earsonar backs off this long
+# rather than fighting you.
+manual_override_minutes = 30.0
+
+[call_guard]
+# Suppress switching while a call app is holding an audio session, so a switch
+# never dumps a call onto the speaker. Heuristic, not real call detection.
+enabled = true
+blocks = ["to_speaker"]
+processes = ["Discord.exe", "ms-teams.exe", "Zoom.exe", "slack.exe"]
+active_for_s = 10.0

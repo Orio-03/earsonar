@@ -1,0 +1,342 @@
+"""End-to-end training pipeline on a synthetic session.
+
+This exercises load_dataset -> features -> split -> fit -> evaluate -> save/load
+without a camera, so real captured data does not run this code path for the first time.
+"""
+
+from __future__ import annotations
+
+import json
+
+import cv2
+import numpy as np
+import pytest
+
+from earsonar.classifier import train as train_mod
+from earsonar.classifier.features import HogExtractor
+from earsonar.classifier.model import EarClassifier, geometry_config
+from earsonar.config import DetectionConfig
+from earsonar.errors import ModelMismatch
+from earsonar.vision.geometry import (
+    CHIN_IDX,
+    FOREHEAD_IDX,
+    LEFT_TRAGION_IDX,
+    NOSE_BRIDGE_IDX,
+    RIGHT_TRAGION_IDX,
+)
+
+W, H = 640, 480
+DET = DetectionConfig()
+
+
+def face_points(cx=320.0, cy=240.0, height=200.0) -> np.ndarray:
+    pts = np.zeros((478, 2), dtype=np.float64)
+    pts[FOREHEAD_IDX] = (cx, cy - height / 2)
+    pts[CHIN_IDX] = (cx, cy + height / 2)
+    pts[NOSE_BRIDGE_IDX] = (cx, cy - height * 0.1)
+    for i in RIGHT_TRAGION_IDX:
+        pts[i] = (cx - height * 0.4, cy)
+    for i in LEFT_TRAGION_IDX:
+        pts[i] = (cx + height * 0.4, cy)
+    return pts
+
+
+def make_frame(points, wearing: bool, rng) -> np.ndarray:
+    """A textured head-ish scene, with a dark blob at each ear when 'wearing'."""
+    frame = rng.integers(90, 150, (H, W, 3), dtype=np.uint8)
+    cv2.ellipse(frame, (320, 240), (95, 120), 0, 0, 360, (170, 165, 160), -1)
+    for idx_group in (RIGHT_TRAGION_IDX, LEFT_TRAGION_IDX):
+        anchor = points[list(idx_group)].mean(axis=0)
+        # The ear itself.
+        cv2.circle(frame, tuple(anchor.astype(int)), 22, (150, 145, 140), -1)
+        if wearing:
+            # The earbud: a dark blob plus a cable descending.
+            cv2.circle(frame, tuple(anchor.astype(int)), 11, (35, 35, 38), -1)
+            cv2.line(
+                frame, tuple(anchor.astype(int)), tuple((anchor + [0, 70]).astype(int)), (240, 240, 240), 2
+            )
+    return frame
+
+
+def write_session(root, name: str, n_per_class: int, rng, scenarios=("neutral",)):
+    session = root / name
+    (session / "frames").mkdir(parents=True, exist_ok=True)
+    rows = []
+    i = 0
+    for scenario in scenarios:
+        for wearing in (True, False):
+            for _ in range(n_per_class):
+                i += 1
+                jitter = rng.normal(0, 3, 2)
+                points = face_points(320.0 + jitter[0], 240.0 + jitter[1], 200.0)
+                frame = make_frame(points, wearing, rng)
+                fname = f"{i:06d}.png"
+                cv2.imwrite(str(session / "frames" / fname), frame)
+                label = "wearing" if wearing else "not_wearing"
+                rows.append(
+                    {
+                        "frame_file": fname,
+                        "t": float(i),
+                        "label_left": label,
+                        "label_right": label,
+                        "scenario_tag": scenario,
+                        "yaw": 0.0,
+                        "pitch": 0.0,
+                        "roll": 0.0,
+                        "frame_size": [W, H],
+                        "crop_half_scale": DET.crop_half_scale,
+                        "landmarks": np.round(points, 2).tolist(),
+                    }
+                )
+    (session / "labels.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    return session
+
+
+@pytest.fixture
+def sessions(tmp_path):
+    rng = np.random.default_rng(7)
+    root = tmp_path / "sessions"
+    write_session(root, "20260101-000000-aaa", 14, rng)
+    write_session(root, "20260102-000000-bbb", 14, rng)
+    return root
+
+
+# --- dataset ---------------------------------------------------------------
+
+
+def test_load_dataset_builds_crops_for_both_ears(sessions):
+    data = train_mod.load_dataset(sessions, DET)
+    # 2 sessions x 2 classes x 14 frames x 2 ears
+    assert len(data) == 112
+    assert data.n_sessions == 2
+    assert set(data.sides.tolist()) == {"left", "right"}
+    assert data.X.shape[1:] == (DET.crop_px, DET.crop_px)
+    assert data.y.sum() == 56
+
+
+def test_load_dataset_errors_when_empty(tmp_path):
+    with pytest.raises(FileNotFoundError, match="no capture sessions"):
+        train_mod.load_dataset(tmp_path / "nothing", DET)
+
+
+def test_crops_are_regenerated_from_current_geometry(sessions):
+    """Changing crop geometry must change the crops without re-capturing."""
+    small = train_mod.load_dataset(sessions, DetectionConfig(crop_px=32))
+    assert small.X.shape[1:] == (32, 32)
+
+
+# --- splitting -------------------------------------------------------------
+
+
+def test_split_is_grouped_by_session(sessions):
+    data = train_mod.load_dataset(sessions, DET)
+    train_idx, test_idx, grouped = train_mod.split_indices(data)
+    assert grouped is True
+    # The decisive property: no session appears on both sides of the split.
+    assert not set(data.groups[train_idx]) & set(data.groups[test_idx])
+
+
+def test_single_session_falls_back_and_flags_itself(tmp_path):
+    rng = np.random.default_rng(3)
+    root = tmp_path / "one"
+    write_session(root, "20260101-000000-solo", 14, rng)
+    data = train_mod.load_dataset(root, DET)
+    _, _, grouped = train_mod.split_indices(data)
+    assert grouped is False  # caller must warn that the number is inflated
+
+
+# --- features and fitting --------------------------------------------------
+
+
+def test_hog_descriptor_size_and_determinism(sessions):
+    data = train_mod.load_dataset(sessions, DET)
+    extractor = HogExtractor(crop_px=DET.crop_px)
+    assert extractor.n_features == 1764
+    a = extractor.transform(data.X[:4])
+    b = extractor.transform(data.X[:4])
+    assert a.shape == (4, 1764)
+    assert np.array_equal(a, b)
+
+
+def test_pipeline_learns_the_synthetic_signal(sessions):
+    data = train_mod.load_dataset(sessions, DET)
+    features = HogExtractor(crop_px=DET.crop_px).transform(data.X)
+    train_idx, test_idx, _ = train_mod.split_indices(data)
+
+    pipeline = train_mod.build_pipelines()["logreg"]
+    pipeline.fit(features[train_idx], data.y[train_idx])
+    proba = pipeline.predict_proba(features[test_idx])[:, 1]
+    metrics = train_mod.evaluate(proba, data, test_idx, DET)
+
+    # The synthetic earbud is unmissable; this asserts the plumbing, not the model.
+    assert metrics["accuracy"] > 0.9
+    assert 0.0 <= metrics["abstain_fraction"] <= 1.0
+    assert metrics["n_test"] == len(test_idx)
+    assert "neutral" in metrics["per_scenario"]
+
+
+# --- the quality bar -------------------------------------------------------
+
+
+def metrics_for(**over):
+    """A fully-evaluable metrics dict; override individual fields per test."""
+    base = {
+        "accuracy": 0.97,
+        "precision_wearing_confident": 1.0,
+        "precision_not_wearing_confident": 1.0,
+        "n_confident_wearing": 400,
+        "n_confident_not_wearing": 400,
+        "abstain_fraction": 0.10,
+        "per_scenario": {
+            "neutral": {"n": 500, "accuracy": 0.97},
+            **{t: {"n": 40, "accuracy": 0.97} for t in train_mod.HARD_NEGATIVE_TAGS},
+        },
+    }
+    base.update(over)
+    return base
+
+
+def test_bar_passes_on_a_good_model():
+    failures, skipped = train_mod.check_bar(metrics_for())
+    assert failures == []
+    assert skipped == []
+
+
+def test_bar_catches_each_failure_mode():
+    failures, _ = train_mod.check_bar(
+        metrics_for(
+            accuracy=0.80,
+            precision_wearing_confident=0.90,
+            abstain_fraction=0.60,
+            per_scenario={
+                "neg_in_hand": {"n": 40, "accuracy": 0.50},
+                "neg_on_desk": {"n": 40, "accuracy": 0.99},
+                "neg_around_neck": {"n": 40, "accuracy": 0.99},
+            },
+        )
+    )
+    joined = " | ".join(failures)
+    assert "accuracy" in joined
+    assert "precision(wearing" in joined
+    assert "abstain" in joined
+    assert "neg_in_hand" in joined
+
+
+def test_hard_negatives_are_scored_individually():
+    """A weak hard-negative subset must fail even when overall accuracy is high."""
+    failures, _ = train_mod.check_bar(
+        metrics_for(
+            accuracy=0.99,
+            per_scenario={
+                "neutral": {"n": 500, "accuracy": 1.0},
+                "neg_in_hand": {"n": 40, "accuracy": 0.99},
+                "neg_on_desk": {"n": 40, "accuracy": 0.99},
+                "neg_around_neck": {"n": 40, "accuracy": 0.60},
+            },
+        )
+    )
+    assert len(failures) == 1
+    assert "neg_around_neck" in failures[0]
+
+
+# --- the sample-size guard -------------------------------------------------
+#
+# Regression: the first pilot reported "precision 0.976 < 0.99" off a single error
+# in 42 samples. At that n, 0.99 is unreachable without a perfect score, so the
+# "failure" carried no information. Too little data must read as a dataset gap.
+
+
+def test_small_confident_band_is_not_reported_as_a_failure():
+    failures, skipped = train_mod.check_bar(
+        metrics_for(precision_wearing_confident=0.976, n_confident_wearing=42)
+    )
+    assert failures == []
+    assert any("precision(wearing" in note and "42" in note for note in skipped)
+
+
+def test_large_confident_band_still_fails_properly():
+    failures, skipped = train_mod.check_bar(
+        metrics_for(precision_wearing_confident=0.976, n_confident_wearing=500)
+    )
+    assert any("precision(wearing" in f for f in failures)
+    assert not any("precision(wearing" in s for s in skipped)
+
+
+def test_empty_confident_band_is_flagged():
+    failures, skipped = train_mod.check_bar(
+        metrics_for(precision_wearing_confident=None, n_confident_wearing=0)
+    )
+    assert failures == []
+    assert any("no samples landed" in note for note in skipped)
+
+
+def test_uncaptured_hard_negatives_are_flagged_not_silently_passed():
+    """The pilot captured none of these -- that must be loud, not invisible."""
+    failures, skipped = train_mod.check_bar(
+        metrics_for(per_scenario={"neutral": {"n": 500, "accuracy": 0.98}})
+    )
+    assert failures == []
+    for tag in train_mod.HARD_NEGATIVE_TAGS:
+        assert any(tag in note and "not captured" in note for note in skipped)
+
+
+def test_thin_hard_negative_subset_is_not_a_verdict():
+    failures, skipped = train_mod.check_bar(
+        metrics_for(
+            per_scenario={
+                "neutral": {"n": 500, "accuracy": 0.98},
+                "neg_in_hand": {"n": 3, "accuracy": 0.33},
+                "neg_on_desk": {"n": 40, "accuracy": 0.99},
+                "neg_around_neck": {"n": 40, "accuracy": 0.99},
+            }
+        )
+    )
+    assert failures == []
+    assert any("neg_in_hand" in note and "only 3" in note for note in skipped)
+
+
+# --- persistence -----------------------------------------------------------
+
+
+def test_model_roundtrip(sessions, tmp_path):
+    data = train_mod.load_dataset(sessions, DET)
+    extractor = HogExtractor(crop_px=DET.crop_px)
+    features = extractor.transform(data.X)
+    pipeline = train_mod.build_pipelines()["logreg"]
+    pipeline.fit(features, data.y)
+
+    model = EarClassifier(
+        pipeline=pipeline,
+        extractor=extractor,
+        geometry=geometry_config(DET),
+        metrics={},
+        meta={},
+    )
+    path = model.save(tmp_path / "m.joblib")
+    reloaded = EarClassifier.load(path, detection=DET)
+
+    assert reloaded.extractor.n_features == extractor.n_features
+    np.testing.assert_allclose(reloaded.predict_proba(data.X[:5]), model.predict_proba(data.X[:5]), atol=1e-9)
+    assert 0.0 <= reloaded.predict_one(data.X[0]) <= 1.0
+
+
+def test_geometry_drift_is_fatal(sessions, tmp_path):
+    """Retuning crops after training would silently mispredict -- refuse to load."""
+    data = train_mod.load_dataset(sessions, DET)
+    extractor = HogExtractor(crop_px=DET.crop_px)
+    pipeline = train_mod.build_pipelines()["logreg"]
+    pipeline.fit(extractor.transform(data.X), data.y)
+    path = EarClassifier(
+        pipeline=pipeline,
+        extractor=extractor,
+        geometry=geometry_config(DET),
+        metrics={},
+        meta={},
+    ).save(tmp_path / "m.joblib")
+
+    drifted = DetectionConfig(crop_half_scale=DET.crop_half_scale + 0.05)
+    with pytest.raises(ModelMismatch, match="crop_half_scale"):
+        EarClassifier.load(path, detection=drifted)
+
+    # Loading without a config to check against is still allowed.
+    assert EarClassifier.load(path) is not None
