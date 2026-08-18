@@ -312,6 +312,49 @@ def check_bar(metrics: dict, coverage: dict[str, dict] | None = None) -> tuple[l
     return failures, skipped
 
 
+def shortcut_probe(data: Dataset, features_fn, train_idx, test_idx) -> dict:
+    """Detect whether the model can classify without looking at the ear.
+
+    Blanks the centre of every crop -- deleting the ear entirely -- and retrains. If
+    the ear-free crops score about as well as the full ones, the model is reading
+    background, head position or framing rather than the earbud, and its accuracy
+    will not survive a change of pose or scene.
+
+    This is easy to create accidentally: recording "wearing" and "not wearing" as
+    separate blocks of time lets everything else in frame correlate with the label.
+    The first real dataset did exactly that, and ear-blanked crops matched the full
+    ones to within 0.01.
+    """
+    size = data.X.shape[1]
+    c = max(1, size // 4)
+    blanked = data.X.copy()
+    blanked[:, c:-c, c:-c] = 0
+
+    full = features_fn(data.X)
+    without_ear = features_fn(blanked)
+
+    scores = {}
+    for label, feats in (("full", full), ("ear_blanked", without_ear)):
+        pipeline = build_pipelines()["logreg"]
+        pipeline.fit(feats[train_idx], data.y[train_idx])
+        scores[label] = float((pipeline.predict(feats[test_idx]) == data.y[test_idx]).mean())
+
+    # Chance level, so "no better than guessing" is not mistaken for a clean probe.
+    majority = float(max(data.y[test_idx].mean(), 1 - data.y[test_idx].mean()))
+    scores["majority_baseline"] = majority
+
+    # What fraction of the model's above-chance skill survives deleting the ear.
+    # Comparing ear_blanked against the full score directly is too forgiving: a leak
+    # that supplies most of the signal still matters even when the full crop scores
+    # somewhat higher. Measured on the first real dataset this came out at 0.68.
+    full_lift = scores["full"] - majority
+    blanked_lift = scores["ear_blanked"] - majority
+    strength = blanked_lift / full_lift if full_lift > 1e-6 else (1.0 if blanked_lift > 0.05 else 0.0)
+    scores["leak_strength"] = float(max(0.0, strength))
+    scores["leaks"] = bool(blanked_lift > 0.05 and scores["leak_strength"] > 0.5)
+    return scores
+
+
 def worst_crops_montage(data: Dataset, test_idx, proba, path: Path, limit: int = 24):
     """The fastest misclassification triage: look at what it got wrong."""
     import cv2

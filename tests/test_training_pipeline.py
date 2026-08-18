@@ -394,3 +394,67 @@ def test_trained_hard_negative_that_scores_badly_still_fails():
     coverage = {t: {"n_train": 200} for t in train_mod.HARD_NEGATIVE_TAGS}
     failures, _ = train_mod.check_bar(metrics, coverage)
     assert any("neg_in_hand" in f for f in failures)
+
+
+# --- background shortcut probe ---------------------------------------------
+#
+# Regression: the first three real sessions produced a model that scored 0.725
+# cross-session while classifying almost as well with the ear deleted. WEARING and
+# NOT_WEARING were recorded as separate blocks of time, so posture and background
+# correlated with the label and the model learned those instead of the earbud.
+
+
+def _probe_data(n=80, seed=0):
+    rng = np.random.default_rng(seed)
+    y = np.array([i % 2 for i in range(n)])
+    groups = np.array(["a" if i < n // 2 else "b" for i in range(n)])
+    X = rng.integers(90, 140, (n, 32, 32), dtype=np.uint8)
+    return X, y, groups
+
+
+def _dataset(X, y, groups):
+    return train_mod.Dataset(
+        X=X,
+        y=y,
+        groups=groups,
+        scenarios=np.array(["neutral"] * len(y)),
+        sides=np.array(["left"] * len(y)),
+    )
+
+
+def test_probe_flags_a_label_correlated_background():
+    """Signal placed only in the border must be caught."""
+    X, y, groups = _probe_data()
+    for i, label in enumerate(y):
+        if label:
+            X[i, :6, :] = 255  # a bright band in the border, never near the centre
+    data = _dataset(X, y, groups)
+    ex = HogExtractor(crop_px=32)
+    tr = np.flatnonzero(groups == "a")
+    te = np.flatnonzero(groups == "b")
+
+    probe = train_mod.shortcut_probe(data, ex.transform, tr, te)
+    assert probe["leaks"] is True
+    assert probe["leak_strength"] > 0.5
+
+
+def test_probe_passes_when_the_signal_is_in_the_ear_region():
+    X, y, groups = _probe_data(seed=3)
+    for i, label in enumerate(y):
+        if label:
+            X[i, 12:20, 12:20] = 255  # centre only, where the ear lives
+    data = _dataset(X, y, groups)
+    ex = HogExtractor(crop_px=32)
+    probe = train_mod.shortcut_probe(
+        data, ex.transform, np.flatnonzero(groups == "a"), np.flatnonzero(groups == "b")
+    )
+    assert probe["leaks"] is False
+
+
+def test_probe_reports_chance_baseline():
+    X, y, groups = _probe_data()
+    data = _dataset(X, y, groups)
+    probe = train_mod.shortcut_probe(
+        data, HogExtractor(crop_px=32).transform, np.flatnonzero(groups == "a"), np.flatnonzero(groups == "b")
+    )
+    assert probe["majority_baseline"] == pytest.approx(0.5, abs=0.05)

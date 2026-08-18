@@ -87,6 +87,27 @@ def main(argv=None, *, force: bool = False, seed: int = 0) -> int:
     if montage:
         print(f"\n  worst-scoring crops: {montage}")
 
+    probe = train_mod.shortcut_probe(data, extractor.transform, train_idx, test_idx)
+    print("\n  background shortcut probe:")
+    print(f"    full crop        {probe['full']:.3f}")
+    print(f"    ear blanked out  {probe['ear_blanked']:.3f}   (chance {probe['majority_baseline']:.3f})")
+    print(
+        f"    background leak  {probe['leak_strength']:.0%} of the model's above-chance "
+        "skill survives deleting the ear"
+    )
+    if probe["leaks"]:
+        print(
+            "\n  !! THE MODEL IS LARGELY NOT LOOKING AT THE EAR.\n"
+            "     Deleting the ear barely changes the score, so it is classifying on\n"
+            "     background, head position or framing. That will not survive a change\n"
+            "     of pose or scene, and it is why hard negatives fail: buds-in-hand has\n"
+            "     the same background as wearing.\n"
+            "     Cause: recording WEARING and NOT_WEARING as separate blocks of time,\n"
+            "     which lets everything else in frame correlate with the label.\n"
+            "     Fix: alternate the two classes every few seconds WITHOUT otherwise\n"
+            "     moving -- same posture, same framing, same background."
+        )
+
     coverage = train_mod.scenario_coverage(data, train_idx, test_idx)
     starved = {
         tag: c["n_train"] for tag, c in coverage.items() if c["n_train"] < train_mod.MIN_TRAIN_PER_SCENARIO
@@ -112,7 +133,11 @@ def main(argv=None, *, force: bool = False, seed: int = 0) -> int:
         "bar": train_mod.BAR,
         "failures": failures,
         "not_evaluated": skipped,
+        "shortcut_probe": probe,
     }
+    if probe["leaks"]:
+        # A model that ignores the ear must never be saved, whatever it scores.
+        failures.insert(0, "background shortcut: the model classifies without the ear")
     (paths.models_dir()).mkdir(parents=True, exist_ok=True)
     (paths.models_dir() / "training_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 

@@ -67,6 +67,13 @@ HELP = [
     "1 / 2 = one-ear shot (left/right)     + - = crop size     d = crop view     q = quit & save",
 ]
 
+# The single most important instruction in the whole tool. Recording the two classes
+# as separate blocks of time lets background, posture and framing correlate with the
+# label; the model then learns those instead of the earbud and collapses the moment
+# the scene changes. Measured on the first dataset: crops with the ear blanked out
+# scored as well as the full crops.
+PROTOCOL = "ALTERNATE w and n every few seconds -- do NOT move between them"
+
 
 class Session:
     def __init__(self, root: Path, cfg):
@@ -171,6 +178,8 @@ def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px
     _shade(canvas, 0, 108)
     _text(canvas, prompt, (16, 34), scale=0.78, colour=(120, 220, 255), thickness=2)
     _text(canvas, f"scenario: {tag}", (16, 66), scale=0.6, colour=(210, 210, 210))
+    (pw, _), _ = cv2.getTextSize(PROTOCOL, FONT, 0.58, 2)
+    _text(canvas, PROTOCOL, (DISPLAY_WIDTH - pw - 16, 34), scale=0.58, colour=(90, 210, 255))
     _text(
         canvas,
         f"wearing {session.total('wearing')}   not_wearing {session.total('not_wearing')}"
