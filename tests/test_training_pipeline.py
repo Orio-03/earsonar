@@ -130,19 +130,31 @@ def test_crops_are_regenerated_from_current_geometry(sessions):
 
 def test_split_is_grouped_by_session(sessions):
     data = train_mod.load_dataset(sessions, DET)
-    train_idx, test_idx, grouped = train_mod.split_indices(data)
-    assert grouped is True
+    train_idx, test_idx, unit = train_mod.split_indices(data)
+    assert unit == "session"
     # The decisive property: no session appears on both sides of the split.
     assert not set(data.groups[train_idx]) & set(data.groups[test_idx])
 
 
-def test_single_session_falls_back_and_flags_itself(tmp_path):
+def test_single_session_falls_back_to_clips_not_random(tmp_path):
+    """A random split on one session reports memorisation, so clips are the fallback."""
     rng = np.random.default_rng(3)
     root = tmp_path / "one"
-    write_session(root, "20260101-000000-solo", 14, rng)
+    write_session(root, "20260101-000000-solo", 14, rng, scenarios=("neutral", "lean_back"))
     data = train_mod.load_dataset(root, DET)
-    _, _, grouped = train_mod.split_indices(data)
-    assert grouped is False  # caller must warn that the number is inflated
+    train_idx, test_idx, unit = train_mod.split_indices(data)
+    assert unit == "clip"
+    assert not set(data.clips[train_idx]) & set(data.clips[test_idx])
+
+
+def test_clips_are_detected_from_timestamps(tmp_path):
+    rng = np.random.default_rng(5)
+    root = tmp_path / "clips"
+    write_session(root, "20260101-000000-aaa", 6, rng, scenarios=("neutral", "lean_back"))
+    data = train_mod.load_dataset(root, DET)
+    # Two scenarios x two labels, each a contiguous run -> at least four clips.
+    assert data.n_clips >= 4
+    assert all("#" in c for c in data.clips)
 
 
 # --- features and fitting --------------------------------------------------
@@ -356,6 +368,7 @@ def test_coverage_counts_training_examples_per_tested_scenario():
         groups=np.array(["a", "a", "a", "b", "b", "b"]),
         scenarios=np.array(["neutral", "neutral", "neutral", "neutral", "neg_in_hand", "neg_in_hand"]),
         sides=np.array(["left"] * 6),
+        clips=np.array(["a#0", "a#0", "a#1", "b#0", "b#1", "b#1"]),
     )
     coverage = train_mod.scenario_coverage(data, np.array([0, 1, 2]), np.array([3, 4, 5]))
     assert coverage["neutral"]["n_train"] == 3
@@ -419,6 +432,7 @@ def _dataset(X, y, groups):
         groups=groups,
         scenarios=np.array(["neutral"] * len(y)),
         sides=np.array(["left"] * len(y)),
+        clips=np.array([f"{g}#{i // 4}" for i, g in enumerate(groups)]),
     )
 
 

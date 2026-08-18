@@ -32,13 +32,17 @@ RECORD_FPS = 4.0
 
 # Coverage checklist. Balanced counts across these matter far more than raw volume,
 # and the hard negatives are what decide whether the classifier is usable at all.
+# head_down was dropped: its crops are near-black with wildly variable exposure
+# (mean 96, std 89) and scored exactly 0.500 -- chance -- while dragging overall
+# accuracy from 0.984 to 0.957. The runtime pose gate abstains beyond 30 degrees of
+# pitch anyway, so there is nothing to gain from training on a pose it will refuse
+# to judge.
 SCENARIOS = [
     ("neutral", "Look at the screen normally"),
     ("head_left_20", "Turn head slightly left"),
     ("head_left_45", "Turn head well left"),
     ("head_right_20", "Turn head slightly right"),
     ("head_right_45", "Turn head well right"),
-    ("head_down", "Look down at the keyboard"),
     ("lean_back", "Lean back in the chair"),
     ("hair_tucked", "Hair tucked behind ears"),
     ("hair_loose", "Hair loose over ears"),

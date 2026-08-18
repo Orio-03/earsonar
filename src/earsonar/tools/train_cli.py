@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import time
 
+import numpy as np
+
 from .. import config as config_mod
 from .. import paths
 from ..classifier import train as train_mod
@@ -36,33 +38,53 @@ def main(argv=None, *, force: bool = False, seed: int = 0) -> int:
     print(f"\nextracting {extractor.name} features ({extractor.n_features}-d)...")
     features = extractor.transform(data.X)
 
-    train_idx, test_idx, grouped = train_mod.split_indices(data, seed=seed)
+    train_idx, test_idx, unit = train_mod.split_indices(data, seed=seed)
     print(f"  train {len(train_idx)} / test {len(test_idx)}")
-    if grouped:
+    if unit == "session":
         print("  split: by session (held-out sessions were never seen in training)")
+    elif unit == "clip":
+        print(f"  split: by clip ({data.n_clips} clips; no clip appears on both sides)")
+        print(
+            "\n  NOTE: only one capture session, so this measures generalisation across\n"
+            "        clips, not across days. It is a real number -- unlike a random split --\n"
+            "        but a second session on a different day is what tests lighting and setup."
+        )
     else:
         print(
-            "\n  !! WARNING: only one capture session, so the split is random, not by session.\n"
+            "\n  !! WARNING: too few clips to group by, so the split is random.\n"
             "     Consecutive webcam frames are near-identical, so near-duplicates land on\n"
-            "     both sides and this accuracy is INFLATED. Treat it as a floor test only:\n"
-            "     failing here means the approach does not work; passing does not mean it does.\n"
-            "     Capture on a second day to get a number that predicts real behaviour."
+            "     both sides and this accuracy is INFLATED. Capture more alternations."
         )
 
     best = None
     print("\nfitting...")
-    for name, pipeline in train_mod.build_pipelines().items():
-        t0 = time.perf_counter()
-        pipeline.fit(features[train_idx], data.y[train_idx])
-        proba = pipeline.predict_proba(features[test_idx])[:, 1]
+    if unit == "clip":
+        # Every sample gets a prediction from a model blind to its clip, so metrics
+        # cover the whole dataset instead of one arbitrary fold. A single fold read
+        # 0.907 on a real session where the fold average was 0.957.
+        proba, covered, pipeline, n_folds = train_mod.out_of_fold_proba(features, data, data.clips, seed=seed)
+        test_idx = np.flatnonzero(covered)
+        proba = proba[covered]
         metrics = train_mod.evaluate(proba, data, test_idx, det)
-        elapsed = time.perf_counter() - t0
+        name = "logreg"
         print(
             f"  {name:7} acc {metrics['accuracy']:.3f}  auc {_fmt(metrics['roc_auc'])}"
-            f"  abstain {metrics['abstain_fraction']:.2f}  ({elapsed:.1f}s)"
+            f"  abstain {metrics['abstain_fraction']:.2f}  ({n_folds}-fold out-of-fold)"
         )
-        if best is None or metrics["accuracy"] > best[2]["accuracy"]:
-            best = (name, pipeline, metrics, proba)
+        best = (name, pipeline, metrics, proba)
+    else:
+        for name, pipeline in train_mod.build_pipelines().items():
+            t0 = time.perf_counter()
+            pipeline.fit(features[train_idx], data.y[train_idx])
+            proba = pipeline.predict_proba(features[test_idx])[:, 1]
+            metrics = train_mod.evaluate(proba, data, test_idx, det)
+            elapsed = time.perf_counter() - t0
+            print(
+                f"  {name:7} acc {metrics['accuracy']:.3f}  auc {_fmt(metrics['roc_auc'])}"
+                f"  abstain {metrics['abstain_fraction']:.2f}  ({elapsed:.1f}s)"
+            )
+            if best is None or metrics["accuracy"] > best[2]["accuracy"]:
+                best = (name, pipeline, metrics, proba)
 
     name, pipeline, metrics, proba = best
     print(f"\nbest: {name}")
@@ -87,7 +109,13 @@ def main(argv=None, *, force: bool = False, seed: int = 0) -> int:
     if montage:
         print(f"\n  worst-scoring crops: {montage}")
 
-    probe = train_mod.shortcut_probe(data, extractor.transform, train_idx, test_idx)
+    probe = train_mod.shortcut_probe(
+        data,
+        extractor.transform,
+        train_idx,
+        test_idx,
+        groups=data.clips if unit == "clip" else None,
+    )
     print("\n  background shortcut probe:")
     print(f"    full crop        {probe['full']:.3f}")
     print(f"    ear blanked out  {probe['ear_blanked']:.3f}   (chance {probe['majority_baseline']:.3f})")
@@ -126,7 +154,7 @@ def main(argv=None, *, force: bool = False, seed: int = 0) -> int:
     report = {
         "trained_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "model": name,
-        "session_grouped_split": grouped,
+        "split_unit": unit,
         "n_samples": len(data),
         "n_sessions": data.n_sessions,
         "metrics": metrics,
@@ -172,7 +200,7 @@ def main(argv=None, *, force: bool = False, seed: int = 0) -> int:
             "trained_at": report["trained_at"],
             "n_samples": len(data),
             "n_sessions": data.n_sessions,
-            "session_grouped_split": grouped,
+            "split_unit": unit,
         },
     )
     print(f"saved: {model.save()}")
