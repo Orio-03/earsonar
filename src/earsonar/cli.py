@@ -180,7 +180,7 @@ def _camera_detail(cfg) -> str:
 def cmd_capture(args, cfg) -> int:
     from .tools import capture
 
-    return capture.main(resume=args.resume, session_id=args.session)
+    return capture.main(resume=args.resume, session_id=args.session, guided=args.guided, reps=args.reps)
 
 
 def cmd_train(args, cfg) -> int:
@@ -229,6 +229,14 @@ def build_parser() -> argparse.ArgumentParser:
         "(use this after quitting part-way through a sitting)",
     )
     p.add_argument("--session", default=None, help="resume a specific session id")
+    p.add_argument(
+        "--guided",
+        action="store_true",
+        help="the tool drives put-in/take-out cycles and labels automatically, instead "
+        "of you holding w/n. Produces many short alternations, which is what makes a "
+        "clip-grouped evaluation meaningful.",
+    )
+    p.add_argument("--reps", type=int, default=6, help="guided alternations per scenario")
     p.set_defaults(func=cmd_capture)
 
     p = sub.add_parser("train", help="fit the ear classifier on captured sessions")

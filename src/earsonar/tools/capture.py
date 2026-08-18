@@ -75,6 +75,75 @@ HELP = [
 PROTOCOL = "ALTERNATE w and n every few seconds -- do NOT move between them"
 
 
+# --- guided mode -----------------------------------------------------------
+#
+# Holding a key by hand reliably produced 13-27 second blocks: roughly one WEARING
+# clip and one NOT_WEARING clip per scenario. With a single alternation, everything
+# that drifts over those tens of seconds -- posture, hands, light -- is perfectly
+# confounded with the label, and the model learns the moment rather than the earbud.
+#
+# Guided mode takes the timing away from the operator. It cycles
+# prepare -> record -> prepare -> record, labelling automatically and recording
+# nothing during the prepare phases, so the frames where hands are at the ears mid
+# swap never enter the dataset. Many short alternations per scenario are what let a
+# clip-grouped split mean anything.
+
+PREPARE_S = 4.0
+RECORD_S = 4.0
+DEFAULT_REPS = 6
+
+
+class GuidedRunner:
+    """Drives put-in / take-out cycles and reports what to do right now."""
+
+    def __init__(self, reps: int = DEFAULT_REPS, prepare_s: float = PREPARE_S, record_s: float = RECORD_S):
+        self.reps = reps
+        self.prepare_s = prepare_s
+        self.record_s = record_s
+        self.reset()
+
+    def reset(self) -> None:
+        self.rep = 0
+        self.phase = 0  # 0 prep-in, 1 record wearing, 2 prep-out, 3 record not_wearing
+        self.t0 = time.monotonic()
+        self.done = False
+
+    @property
+    def _duration(self) -> float:
+        return self.record_s if self.phase in (1, 3) else self.prepare_s
+
+    def label(self) -> str | None:
+        """The label to record this instant, or None while preparing."""
+        if self.done:
+            return None
+        return {1: "wearing", 3: "not_wearing"}.get(self.phase)
+
+    def tick(self) -> None:
+        if self.done:
+            return
+        if time.monotonic() - self.t0 < self._duration:
+            return
+        self.phase = (self.phase + 1) % 4
+        self.t0 = time.monotonic()
+        if self.phase == 0:
+            self.rep += 1
+            if self.rep >= self.reps:
+                self.done = True
+
+    def remaining(self) -> float:
+        return max(0.0, self._duration - (time.monotonic() - self.t0))
+
+    def instruction(self) -> tuple[str, tuple[int, int, int]]:
+        if self.done:
+            return ("SCENARIO COMPLETE  --  press ] for the next one", (120, 220, 255))
+        return {
+            0: ("PUT THE EARBUDS IN", (90, 170, 255)),
+            1: ("HOLD STILL  --  recording WEARING", (90, 240, 90)),
+            2: ("TAKE THE EARBUDS OUT", (90, 170, 255)),
+            3: ("HOLD STILL  --  recording NOT WEARING", (90, 240, 90)),
+        }[self.phase]
+
+
 def latest_session_id(root: Path) -> str | None:
     """Most recent session directory, or None. IDs sort chronologically."""
     existing = sorted(p.name for p in root.glob("*") if (p / "labels.jsonl").exists())
@@ -192,7 +261,19 @@ def _text(canvas, s, org, *, scale=0.62, colour=(255, 255, 255), thickness=2) ->
     cv2.putText(canvas, s, org, FONT, scale, colour, thickness, cv2.LINE_AA)
 
 
-def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px, show_crops, blocked=None):
+def render(
+    frame,
+    face,
+    boxes,
+    scenario,
+    session,
+    half_scale,
+    recording,
+    crop_px,
+    show_crops,
+    blocked=None,
+    runner=None,
+):
     """Build the preview image.
 
     The frame is downscaled to DISPLAY_WIDTH *before* anything is drawn on it. Drawing
@@ -233,6 +314,23 @@ def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px
         scale=0.56,
         colour=(190, 190, 190),
     )
+
+    # --- guided instruction: the largest thing on screen ---
+    if runner is not None:
+        msg, colour = runner.instruction()
+        (tw, _), _ = cv2.getTextSize(msg, FONT, 1.05, 3)
+        _shade(canvas, height - 190, height - 78, alpha=0.7)
+        _text(canvas, msg, ((DISPLAY_WIDTH - tw) // 2, height - 140), scale=1.05, colour=colour, thickness=3)
+        if not runner.done:
+            bar = f"{runner.remaining():.1f}s    rep {runner.rep + 1}/{runner.reps}"
+            (bw, _), _ = cv2.getTextSize(bar, FONT, 0.7, 2)
+            _text(canvas, bar, ((DISPLAY_WIDTH - bw) // 2, height - 100), scale=0.7, colour=(220, 220, 220))
+            # Progress bar for the current phase, so the swap is never rushed.
+            frac = 1.0 - runner.remaining() / max(runner._duration, 1e-6)
+            x0, x1, y0 = 180, DISPLAY_WIDTH - 180, height - 88
+            cv2.rectangle(canvas, (x0, y0), (x1, y0 + 8), (70, 70, 70), -1)
+            cv2.rectangle(canvas, (x0, y0), (int(x0 + (x1 - x0) * frac), y0 + 8), colour, -1)
+        return canvas
 
     # --- recording banner: impossible to miss ---
     if blocked:
@@ -283,7 +381,14 @@ def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px
     return canvas
 
 
-def main(argv=None, *, resume: bool = False, session_id: str | None = None) -> int:
+def main(
+    argv=None,
+    *,
+    resume: bool = False,
+    session_id: str | None = None,
+    guided: bool = False,
+    reps: int = DEFAULT_REPS,
+) -> int:
     cfg = config_mod.load()
     paths.ensure_dirs()
 
@@ -307,6 +412,12 @@ def main(argv=None, *, resume: bool = False, session_id: str | None = None) -> i
     print("\n".join(HELP))
 
     det = cfg.detection
+    runner = GuidedRunner(reps) if guided else None
+    if runner:
+        print(
+            f"guided mode: {reps} alternations per scenario, "
+            f"{PREPARE_S:.0f}s to swap then {RECORD_S:.0f}s recording"
+        )
     half_scale = det.crop_half_scale
     scenario_idx = 0
     debug = True
@@ -343,7 +454,14 @@ def main(argv=None, *, resume: bool = False, session_id: str | None = None) -> i
             key = cv2.waitKey(1) & 0xFF
             recording = None
             blocked = None
-            if key == ord("w"):
+            if runner is not None:
+                runner.tick()
+                recording = runner.label()
+                # A neg_* scenario is not-wearing by definition, so the guided
+                # wearing phase must not fire there.
+                if recording == "wearing" and SCENARIOS[scenario_idx][0].startswith(NEGATIVE_ONLY_PREFIX):
+                    recording = None
+            elif key == ord("w"):
                 if SCENARIOS[scenario_idx][0].startswith(NEGATIVE_ONLY_PREFIX):
                     # Almost always a forgotten scenario switch, not an intent to
                     # label buds-in-hand as worn.
@@ -358,8 +476,12 @@ def main(argv=None, *, resume: bool = False, session_id: str | None = None) -> i
                 debug = not debug
             elif key == ord("]"):
                 scenario_idx = (scenario_idx + 1) % len(SCENARIOS)
+                if runner:
+                    runner.reset()
             elif key == ord("["):
                 scenario_idx = (scenario_idx - 1) % len(SCENARIOS)
+                if runner:
+                    runner.reset()
             elif key in (ord("+"), ord("=")):
                 half_scale = min(0.60, half_scale + 0.01)
             elif key == ord("-"):
@@ -414,6 +536,7 @@ def main(argv=None, *, resume: bool = False, session_id: str | None = None) -> i
                     det.crop_px,
                     debug,
                     blocked,
+                    runner,
                 )
             else:
                 scale = DISPLAY_WIDTH / frame.shape[1]
