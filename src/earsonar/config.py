@@ -52,10 +52,18 @@ class DetectionConfig:
     max_yaw_near_deg: float = 55.0
     max_pitch_deg: float = 30.0
     # Ear crop geometry, in units of face height S = ||p10 - p152||.
-    # Tuned against live frames: 0.20/0.18 frames the whole pinna with margin,
-    # while 0.24 pulls in hair and background and 0.16 clips the ear.
-    crop_half_scale: float = 0.20
-    crop_lateral_offset: float = 0.18
+    #
+    # 0.20/0.18 frames the whole pinna with margin, but that margin is background,
+    # and background is what the model latches onto when the capture protocol lets it
+    # correlate with the label. Measured over three sessions, tightening to 0.16/0.16
+    # halved the background leak (68% -> 44%) and lifted hard-negative accuracy
+    # (0.576 -> 0.646). Tighter still (0.13, 0.11) gained nothing and got noisier.
+    #
+    # This is a mitigation, not a cure: a 44% leak is still large, and the real fix is
+    # interleaving the two classes during capture so nothing but the ear correlates
+    # with the label.
+    crop_half_scale: float = 0.16
+    crop_lateral_offset: float = 0.16
     crop_vertical_offset: float = 0.02
     crop_px: int = 64
     # Far ear counts as occluded when its lateral extent falls below this fraction

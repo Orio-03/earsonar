@@ -44,8 +44,10 @@ max_yaw_near_deg = 55.0   # beyond this, abstain entirely
 max_pitch_deg = 30.0      # looking down at the keyboard -> abstain
 
 # Ear crop geometry, in units of face height (forehead landmark 10 to chin 152).
-crop_half_scale = 0.22
-crop_lateral_offset = 0.06
+# Keep these tight: surplus margin is background, and background is what the model
+# learns if the capture protocol lets it correlate with the label.
+crop_half_scale = 0.16
+crop_lateral_offset = 0.16
 crop_vertical_offset = 0.02
 crop_px = 64
 
