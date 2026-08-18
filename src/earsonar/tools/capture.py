@@ -75,9 +75,24 @@ HELP = [
 PROTOCOL = "ALTERNATE w and n every few seconds -- do NOT move between them"
 
 
+def latest_session_id(root: Path) -> str | None:
+    """Most recent session directory, or None. IDs sort chronologically."""
+    existing = sorted(p.name for p in root.glob("*") if (p / "labels.jsonl").exists())
+    return existing[-1] if existing else None
+
+
 class Session:
-    def __init__(self, root: Path, cfg):
-        self.id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    """One capture sitting.
+
+    A session is the unit the training split groups by, so it must correspond to one
+    set of conditions. Continuing an interrupted sitting therefore has to append to
+    the same session rather than open a new one: two directories recorded minutes
+    apart share lighting, posture and background, and letting the split treat them as
+    independent would put near-identical data on both sides of it.
+    """
+
+    def __init__(self, root: Path, cfg, session_id: str | None = None):
+        self.id = session_id or (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6])
         self.dir = root / self.id
         self.frames_dir = self.dir / "frames"
         self.frames_dir.mkdir(parents=True, exist_ok=True)
@@ -85,7 +100,36 @@ class Session:
         self.cfg = cfg
         self.counts: dict[tuple[str, str], int] = {}
         self._n = 0
+        self.resumed = False
+
+        if session_id is not None and self.labels_path.exists():
+            self._restore()
+            self.resumed = True
         self._fh = self.labels_path.open("a", encoding="utf-8")
+
+    def _restore(self) -> None:
+        """Rebuild counts and the frame counter from what is already on disk.
+
+        Without this the counter restarts at 1 and overwrites the existing frames,
+        silently destroying the part of the sitting being resumed.
+        """
+        for line in self.labels_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            for label in (row.get("label_left"), row.get("label_right")):
+                if label:
+                    key = (row.get("scenario_tag", "unknown"), label)
+                    self.counts[key] = self.counts.get(key, 0) + 1
+        numbered = [int(p.stem) for p in self.frames_dir.glob("*.png") if p.stem.isdigit()]
+        self._n = max(numbered, default=0)
+
+    def scenario_counts(self) -> dict[str, int]:
+        """Frames recorded per scenario tag, for the resume summary."""
+        totals: dict[str, int] = {}
+        for (tag, _), n in self.counts.items():
+            totals[tag] = totals.get(tag, 0) + n
+        return totals
 
     def add(self, frame, face, label_left, label_right, scenario, crop_half_scale):
         self._n += 1
@@ -239,11 +283,27 @@ def render(frame, face, boxes, scenario, session, half_scale, recording, crop_px
     return canvas
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, resume: bool = False, session_id: str | None = None) -> int:
     cfg = config_mod.load()
     paths.ensure_dirs()
-    session = Session(paths.sessions_dir(), cfg)
-    print(f"session: {session.dir}")
+
+    if resume and session_id is None:
+        session_id = latest_session_id(paths.sessions_dir())
+        if session_id is None:
+            print("nothing to resume; starting a new session")
+
+    session = Session(paths.sessions_dir(), cfg, session_id)
+    if session.resumed:
+        done = session.scenario_counts()
+        print(f"RESUMING session {session.id}")
+        print(f"  already recorded: {sum(done.values())} crops across {len(done)} scenario(s)")
+        for tag, n in sorted(done.items()):
+            print(f"    {tag:18} {n}")
+        remaining = [t for t, _ in SCENARIOS if t not in done]
+        if remaining:
+            print(f"  still to cover: {', '.join(remaining)}")
+    else:
+        print(f"session: {session.dir}")
     print("\n".join(HELP))
 
     det = cfg.detection

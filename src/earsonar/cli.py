@@ -180,7 +180,7 @@ def _camera_detail(cfg) -> str:
 def cmd_capture(args, cfg) -> int:
     from .tools import capture
 
-    return capture.main()
+    return capture.main(resume=args.resume, session_id=args.session)
 
 
 def cmd_train(args, cfg) -> int:
@@ -222,6 +222,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("capture", help="record a labelled training session from the webcam")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue the most recent session instead of starting a new one "
+        "(use this after quitting part-way through a sitting)",
+    )
+    p.add_argument("--session", default=None, help="resume a specific session id")
     p.set_defaults(func=cmd_capture)
 
     p = sub.add_parser("train", help="fit the ear classifier on captured sessions")
