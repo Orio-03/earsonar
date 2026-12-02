@@ -100,8 +100,15 @@ What actually determines whether it works:
   "are the earbuds visible anywhere" instead of "are they in the ear."
 - Aim for ~300 frames per class, per ear.
 
-`train` splits by *session*, not randomly — consecutive webcam frames are nearly
-identical, so a random split reports ~99.9 % and tells you nothing.
+`train` groups the split by *session*, or by *clip* (one continuous hold of a single
+label) when there is only one session. Consecutive webcam frames are nearly identical,
+so a random split measures memorisation: on one guided session it read 0.994 accuracy
+where the clip-grouped split read 0.947. Metrics pool out-of-fold predictions, so every
+frame is scored by a model that never saw its clip.
+
+Result on one guided session (86 clips): accuracy 0.946, ROC-AUC 0.985, 6 % abstained.
+A shortcut probe that blanks the ear drops accuracy from 0.947 to 0.621, so the model
+is looking at the ear rather than the background.
 
 ## Project status
 
@@ -110,8 +117,8 @@ identical, so a random split reports ~99.9 % and tells you nothing.
 | Environment, deps, camera | done |
 | Sonar client + REST switching | done, verified live |
 | Ear-crop geometry | done, tuned against live frames |
-| Capture tool | done |
-| Classifier + training | not yet built |
+| Capture tool | done (guided capture, resumable) |
+| Classifier + training | done (HOG + logistic regression / calibrated SVM, clip-grouped evaluation) |
 | Decision state machine | not yet built |
 | Tray app | not yet built |
 
